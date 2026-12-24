@@ -28,6 +28,8 @@ engine_config:
   kda_cp_wave_h: false  # Advance the last packed segment on A3.
   kda_cp_boundary_grad: false  # Advance state and convolution boundary gradients on A3.
   kda_cp_fast_finalize: false  # Write token-major packed gradients on A3.
+  kda_cp_pack_ahead: false  # Read strict Swift packs in order on a background thread.
+  kda_cp_pack_worker: false  # Use one DataLoader process with pack_ahead and pinned memory.
 
   parallel_plan:
     sp_size: 1

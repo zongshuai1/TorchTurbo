@@ -609,6 +609,8 @@ _KDA_CP_FLAGS = (
     "kda_cp_wave_h",
     "kda_cp_boundary_grad",
     "kda_cp_fast_finalize",
+    "kda_cp_pack_ahead",
+    "kda_cp_pack_worker",
 )
 
 
@@ -714,6 +716,8 @@ class EngineConfig:
     kda_cp_wave_h: bool = False
     kda_cp_boundary_grad: bool = False
     kda_cp_fast_finalize: bool = False
+    kda_cp_pack_ahead: bool = False
+    kda_cp_pack_worker: bool = False
 
     plugin_paths: list[str] = field(default_factory=list)
     """``--tt_plugin`` paths."""

@@ -1475,6 +1475,8 @@ def test_kda_cp_yaml_and_direct_config_match(tmp_path):
         "kda_cp_wave_h",
         "kda_cp_boundary_grad",
         "kda_cp_fast_finalize",
+        "kda_cp_pack_ahead",
+        "kda_cp_pack_worker",
     )
     defaults = _build_from_argv([])
     assert defaults.kda_sp_mode == "ulysses"
