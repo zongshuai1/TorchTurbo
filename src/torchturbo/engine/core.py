@@ -145,6 +145,72 @@ class EpochDrivenDataLoader(DataLoader):
         self.sampler.set_epoch(epoch)
 
 
+class _KdaPackedLoader(EpochDrivenDataLoader):
+    """Read one CP accumulation block ahead in order, off the training thread.
+
+    Restricted to deterministic, already packed training data with a single
+    reader. The original sampler, collator and pinning code own each batch.
+    """
+
+    def __iter__(self) -> Iterator[Any]:
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+
+        # Create the iterator on the caller to preserve sampler seeds, RNG
+        # state and epoch boundaries. No collective is issued by the reader.
+        source = super().__iter__()
+        depth = min(self.sampler.rank_block, 4)
+        device = torch.npu.current_device()
+        pending = deque()
+        sentinel = object()
+        it = iter(range(len(self)))
+
+        def read():
+            return next(source, sentinel)
+
+        def produce():
+            with ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="kda_cp_reader",
+                initializer=torch.npu.set_device,
+                initargs=(device,),
+            ) as pool:
+
+                def submit():
+                    if next(it, None) is not None:
+                        pending.append(pool.submit(read))
+
+                for _ in range(depth):
+                    submit()
+                try:
+                    while pending:
+                        batch = pending.popleft().result()
+                        if batch is sentinel:
+                            break
+                        submit()
+                        yield batch
+                        del batch
+                finally:
+                    for job in pending:
+                        job.cancel()
+                    pending.clear()
+
+        if not self.num_workers:
+            return produce()
+
+        def managed():
+            # Futures can retain the original worker iterator through an
+            # exception traceback. Close it after the reader pool joins,
+            # including on partial epochs and data errors.
+            try:
+                yield from produce()
+            finally:
+                if not self.persistent_workers:
+                    source._shutdown_workers()
+
+        return managed()
+
+
 class TorchTurboEngine:
     """One-stop-shop engine for distributed training.
 
@@ -959,7 +1025,28 @@ class TorchTurboEngine:
             sp_info["sp_size"],
         )
 
-        return EpochDrivenDataLoader(
+        loader = EpochDrivenDataLoader
+        if (
+            self.config.kda_cp_pack_ahead
+            and self.config.kda_sp_mode == "cp"
+            and self.config.kda_cp_backend == "ascendc"
+            and sp_info["sp_size"] > 1
+            and num_workers == 0
+            and gbs is not None
+            and rank_block >= 1
+            and type(dataset).__name__ == "PackingDataset"
+            and type(dataset).__module__ == "swift.dataset.packing"
+            and bool(getattr(dataset, "strict", False))
+        ):
+            loader = _KdaPackedLoader
+            # Use the existing ordered queue for pinned batches. Let only a
+            # single CPU batch cross the process boundary at a time.
+            if self.config.kda_cp_pack_worker and pin_memory:
+                num_workers = 1
+                kwargs["prefetch_factor"] = 1
+                logger.info_rank0("KDA CP single CPU worker active")
+            logger.info_rank0("KDA CP ordered packed reader active. Depth %d", min(rank_block, 4))
+        return loader(
             dataset,
             batch_size=batch_size,
             sampler=sampler,

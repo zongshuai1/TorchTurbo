@@ -73,3 +73,8 @@ bash scripts/runs/bailing_v3/install_swift_deps.sh
 # Run training (with the default configuration)
 bash scripts/runs/bailing_v3/swift_pt.sh
 ```
+
+## Ling-VL packed training
+
+See [Packed KDA context parallelism](kda_cp.md) for the optional AscendC
+schedule, input prefetch, A3 build steps and four-host measurements.

@@ -1,5 +1,6 @@
 """Shared training attention adapters for Bailing text and vision-language models."""
 
+import weakref
 from typing import Any
 
 import torch
@@ -7,6 +8,34 @@ from torch import nn
 from torch.distributed import ProcessGroup
 
 from torchturbo.runtime import get_device_runtime
+from torchturbo.utils.functools import cache
+
+
+# Local-shard packed metadata of the current batch, keyed by the identity of the whole-pack
+# PackedParams. All layers of one batch share one device tensor; the weak reference tells a
+# stale entry (object freed and the id reused) from a hit.
+_LOCAL_SHARD_CU: dict[tuple, tuple[weakref.ref, tuple]] = {}
+
+
+def _local_shard_cu_cached(packed_params, cu_host, sp_rank, local_tokens, device):
+    """Clip the whole-pack boundaries to this rank's shard (see ``_local_shard_cu``)."""
+    from torchturbo.models.bailing_hybrid.kda_cp_npu import _local_shard_cu
+
+    if packed_params is None or not _KDA_CP_CACHE_OFFSETS:
+        return _local_shard_cu(cu_host, sp_rank, local_tokens, device)
+    key = (id(packed_params), sp_rank, local_tokens, device)
+    hit = _LOCAL_SHARD_CU.get(key)
+    if hit is not None and hit[0]() is packed_params:
+        return hit[1]
+    if hit is not None:
+        del _LOCAL_SHARD_CU[key]
+    if len(_LOCAL_SHARD_CU) > 64:
+        for stale in [k for k, (ref, _) in _LOCAL_SHARD_CU.items() if ref() is None]:
+            del _LOCAL_SHARD_CU[stale]
+    local = _local_shard_cu(packed_params.cu_seqlens_list, sp_rank, local_tokens, device)
+    _LOCAL_SHARD_CU[key] = (weakref.ref(packed_params), local)
+    return local
+
 
 def patch_rms_norm(norm_cls: type[nn.Module]) -> None:
     """Route the supplied RMSNorm class through the device operator dispatcher."""
@@ -22,6 +51,33 @@ def patch_rms_norm(norm_cls: type[nn.Module]) -> None:
 
 _KDA_SP_MODE = "ulysses"
 _KDA_CP_BACKEND = "auto"
+_KDA_CP_CACHE_OFFSETS = False
+
+
+def set_kda_cp_cache_offsets(enabled: bool) -> None:
+    global _KDA_CP_CACHE_OFFSETS
+    _KDA_CP_CACHE_OFFSETS = enabled
+
+
+@cache
+def _cp_whole_pack(cu, total_tokens, _version):
+    # Keep the full pack separate from the dispatcher cache for the local
+    # convolution shard. Native CP needs offsets, never the GDN chunk tables.
+    from torchturbo.ops.packed_params import build_packed_params
+
+    return build_packed_params(cu, chunk_sizes=(), total_tokens=total_tokens)
+
+
+def _cp_metadata(cu, total_tokens):
+    from torchturbo.ops.packed_params import get_packed_params
+
+    if cu is None:
+        return None, None
+    if _KDA_CP_CACHE_OFFSETS and not (torch.is_inference_mode_enabled() or cu.is_inference()):
+        packed = _cp_whole_pack(cu, total_tokens, cu._version)
+        return packed, packed.cu_seqlens_list
+    packed = get_packed_params(cu, total_tokens)
+    return packed, packed.cu_seqlens.detach().cpu().tolist()
 
 
 def set_kda_sp_mode(mode: str) -> None:
@@ -220,7 +276,10 @@ def patch_kda_forward(
         ranks, replacing the Ulysses all-to-all activation exchanges.
         """
         from torchturbo.models.bailing_hybrid.kda_cp_npu import (
+            KDA_CP_ASYNC,
+            KDA_CP_CONV_PARALLEL,
             CausalConv1dCPFunction,
+            QKVCausalConv1dCPFunction,
             _shard_state_flags,
             kda_cp_core,
         )
@@ -230,11 +289,13 @@ def patch_kda_forward(
 
         batch_size, q_len, _ = hidden_states.shape
         cu_seqlens = kwargs.get("cu_seqlens")
-        packed_params = get_packed_params(cu_seqlens, q_len * sp_size)
-        if packed_params is not None:
-            cu_seqlens = packed_params.cu_seqlens
-        cu_host = cu_seqlens.detach().cpu().tolist() if cu_seqlens is not None else None
+        packed_params, cu_host = _cp_metadata(cu_seqlens, q_len * sp_size)
         need_in, need_out = _shard_state_flags(cu_host, sp_rank, sp_size, q_len)
+        # The operators only see the local shard: give them the packed boundaries
+        # clipped to it. Boundary states are still decided on the whole-pack offsets.
+        local_cu = _local_shard_cu_cached(
+            packed_params, cu_host, sp_rank, q_len, hidden_states.device
+        )
 
         def conv(x: torch.Tensor, conv_mod: nn.Module) -> torch.Tensor:
             return CausalConv1dCPFunction.apply(
@@ -246,16 +307,39 @@ def patch_kda_forward(
                 need_out,
                 sp_group,
                 sp_rank,
+                local_cu,
             )
 
-        q = conv(self.q_proj(hidden_states), self.q_conv1d)
-        k = conv(self.k_proj(hidden_states), self.k_conv1d)
-        v = conv(self.v_proj(hidden_states), self.v_conv1d)
+        q_proj = self.q_proj(hidden_states)
+        k_proj = self.k_proj(hidden_states)
+        v_proj = self.v_proj(hidden_states)
         if self.no_kda_lora:
             g = self.f_proj(hidden_states)
         else:
             g = self.f_b_proj(self.f_a_proj(hidden_states))
         beta = self.b_proj(hidden_states).float()
+        if KDA_CP_ASYNC and KDA_CP_CONV_PARALLEL:
+            q, k, v = QKVCausalConv1dCPFunction.apply(
+                q_proj,
+                k_proj,
+                v_proj,
+                self.q_conv1d.weight.squeeze(1),
+                self.k_conv1d.weight.squeeze(1),
+                self.v_conv1d.weight.squeeze(1),
+                self.q_conv1d.bias,
+                self.k_conv1d.bias,
+                self.v_conv1d.bias,
+                self.q_conv1d.activation,
+                need_in,
+                need_out,
+                sp_group,
+                sp_rank,
+                local_cu,
+            )
+        else:
+            q = conv(q_proj, self.q_conv1d)
+            k = conv(k_proj, self.k_conv1d)
+            v = conv(v_proj, self.v_conv1d)
 
         q = q.unflatten(-1, (-1, self.head_k_dim))
         k = k.unflatten(-1, (-1, self.head_k_dim))
@@ -272,7 +356,9 @@ def patch_kda_forward(
             dt_bias=self.dt_bias,
             scale=None,
             lower_bound=self.lower_bound,
-            cu_seqlens=cu_seqlens,
+            cu_seqlens=local_cu[0] if local_cu is not None else None,
+            cu_seqlens_host=local_cu[1] if local_cu is not None else None,
+            cu_seqlens_global_host=cu_host,
             sp_group=sp_group,
             sp_rank=sp_rank,
             sp_size=sp_size,

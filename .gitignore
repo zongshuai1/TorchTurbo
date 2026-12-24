@@ -13,6 +13,7 @@ __pycache__
 build/
 dist/
 *.whl
+/src/torchturbo/models/bailing_hybrid/libkcp_*.so
 
 # pip temporary dirs
 pip-build-tracker-*/

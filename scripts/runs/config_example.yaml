@@ -16,6 +16,21 @@
 engine_config:
   backend: fsdp2
 
+  # Bailing VL native CP. See docs/runs/bailing_v3/kda_cp.md for dependencies.
+  kda_sp_mode: ulysses  # ulysses or cp
+  kda_cp_backend: auto  # auto, ascendc or fla
+  kda_cp_async: false  # Post CP receives before local compute.
+  kda_cp_conv_parallel: false  # Issue Q/K/V boundary transfers together with async CP.
+  kda_cp_early_send: false  # Send the outgoing KDA state before output finalization.
+  kda_cp_cache_offsets: false  # Share packed offsets across layers.
+  kda_cp_reuse_conv: false  # Reuse AscendC convolution activations in backward.
+  kda_cp_replay_state: false  # Reuse the outgoing boundary in reentrant checkpoint replay.
+  kda_cp_wave_h: false  # Advance the last packed segment on A3.
+  kda_cp_boundary_grad: false  # Advance state and convolution boundary gradients on A3.
+  kda_cp_fast_finalize: false  # Write token-major packed gradients on A3.
+  kda_cp_pack_ahead: false  # Read strict Swift packs in order on a background thread.
+  kda_cp_pack_worker: false  # Use one DataLoader process with pack_ahead and pinned memory.
+
   parallel_plan:
     sp_size: 1
     ep_size: 1

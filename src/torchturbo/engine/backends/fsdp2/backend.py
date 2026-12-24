@@ -933,6 +933,11 @@ class FSDP2Backend(BaseBackend):
                         context_fn=checkpoint_context_fn,
                     )
 
+                if self.config.kda_cp_replay_state:
+                    from torchturbo.models.bailing_hybrid.kda_cp_npu import with_kda_replay_state
+
+                    base_fn = with_kda_replay_state(base_fn)
+
                 def run_fn(*a, **kw):
                     if torch.is_grad_enabled():
                         with recompute_context(module, True, moe_runtime_inputs):

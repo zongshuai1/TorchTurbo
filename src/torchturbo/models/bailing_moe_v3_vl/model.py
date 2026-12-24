@@ -74,10 +74,26 @@ class TurboBailingMoeV3VLForConditionalGeneration(
     ) -> Iterator[None]:
         if not engine_config.mtp.enabled:
             config.text_config.num_nextn_predict_layers = 0
-        from ..bailing_hybrid.attention import set_kda_cp_backend, set_kda_sp_mode
+        from ..bailing_hybrid import attention, kda_cp_npu
 
-        set_kda_sp_mode(engine_config.kda_sp_mode)
-        set_kda_cp_backend(engine_config.kda_cp_backend)
+        if engine_config.kda_cp_reuse_conv and (
+            engine_config.ops.overrides.get("causal_conv1d") != "ascendc_causal_conv1d"
+            or engine_config.kda_cp_backend != "ascendc"
+            or not engine_config.kda_cp_conv_parallel
+            or not engine_config.kda_cp_async
+            or engine_config.kda_sp_mode != "cp"
+        ):
+            raise ValueError("kda_cp_reuse_conv requires parallel AscendC CP convolutions")
+        attention.set_kda_sp_mode(engine_config.kda_sp_mode)
+        attention.set_kda_cp_backend(engine_config.kda_cp_backend)
+        attention.set_kda_cp_cache_offsets(engine_config.kda_cp_cache_offsets)
+        kda_cp_npu.set_kda_cp_async(engine_config.kda_cp_async)
+        kda_cp_npu.set_kda_cp_conv_parallel(engine_config.kda_cp_conv_parallel)
+        kda_cp_npu.set_kda_cp_early_send(engine_config.kda_cp_early_send)
+        kda_cp_npu.set_kda_cp_reuse_conv(engine_config.kda_cp_reuse_conv)
+        kda_cp_npu.set_kda_cp_wave_h(engine_config.kda_cp_wave_h)
+        kda_cp_npu.set_kda_cp_boundary_grad(engine_config.kda_cp_boundary_grad)
+        kda_cp_npu.set_kda_cp_fast_finalize(engine_config.kda_cp_fast_finalize)
         with super().init_context(config, engine_config):
             yield
 

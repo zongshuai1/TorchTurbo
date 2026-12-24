@@ -599,6 +599,30 @@ class FreezePolicy:
 # ---------------------------------------------------------------------------
 
 
+_KDA_CP_FLAGS = (
+    "kda_cp_async",
+    "kda_cp_conv_parallel",
+    "kda_cp_early_send",
+    "kda_cp_cache_offsets",
+    "kda_cp_reuse_conv",
+    "kda_cp_replay_state",
+    "kda_cp_wave_h",
+    "kda_cp_boundary_grad",
+    "kda_cp_fast_finalize",
+    "kda_cp_pack_ahead",
+    "kda_cp_pack_worker",
+)
+
+
+def _kda_settings(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Use the same file-only keys for direct and layered config loading."""
+    return {
+        "kda_sp_mode": data.get("kda_sp_mode", "ulysses"),
+        "kda_cp_backend": data.get("kda_cp_backend", "auto"),
+        **{key: string_to_bool(data[key]) for key in _KDA_CP_FLAGS if key in data},
+    }
+
+
 @dataclass
 class EngineConfig:
     """Top-level configuration for :class:`TorchTurboEngine`.
@@ -676,11 +700,24 @@ class EngineConfig:
     """MFU/HFU reporting settings."""
 
     gbs: int | None = None
-    kda_sp_mode: str = "ulysses"
-    kda_cp_backend: str = "auto"
     """Global batch size in micro-batch units (``--tt_gbs``). When set, the
     engine derives ``gradient_accumulation_steps = gbs * sp_size / world_size``
     """
+
+    # Bailing KDA sequence parallelism. All optimizations are YAML-only.
+    kda_sp_mode: str = "ulysses"
+    kda_cp_backend: str = "auto"
+    kda_cp_async: bool = False
+    kda_cp_conv_parallel: bool = False
+    kda_cp_early_send: bool = False
+    kda_cp_cache_offsets: bool = False
+    kda_cp_reuse_conv: bool = False
+    kda_cp_replay_state: bool = False
+    kda_cp_wave_h: bool = False
+    kda_cp_boundary_grad: bool = False
+    kda_cp_fast_finalize: bool = False
+    kda_cp_pack_ahead: bool = False
+    kda_cp_pack_worker: bool = False
 
     plugin_paths: list[str] = field(default_factory=list)
     """``--tt_plugin`` paths."""
@@ -878,6 +915,9 @@ class EngineConfig:
             "diffusion",
             "mfu",
             "gbs",
+            "kda_sp_mode",
+            "kda_cp_backend",
+            *_KDA_CP_FLAGS,
             "plugin_paths",
             "extra",
         }
@@ -903,8 +943,7 @@ class EngineConfig:
             diffusion=_build_diffusion_config(d),
             mfu=mfu_config,
             gbs=d.get("gbs"),
-            kda_sp_mode=d.get("kda_sp_mode", "ulysses"),
-            kda_cp_backend=d.get("kda_cp_backend", "auto"),
+            **_kda_settings(d),
             plugin_paths=list(d.get("plugin_paths") or []),
             extra=extra,
         )
@@ -1163,6 +1202,7 @@ def build_from_args(
         mfu=_build_mfu_config(fields),
         diffusion=_build_diffusion_config(fields),
         gbs=fields.get("gbs"),
+        **_kda_settings(fields),
         plugin_paths=list(tt.plugins or []),
         extra={},
     )
@@ -1210,6 +1250,7 @@ def _validate_config_file(data: Mapping[str, Any], parents: tuple[str, ...] = ()
             "freeze_policy.patterns",
             "kda_sp_mode",
             "kda_cp_backend",
+            *_KDA_CP_FLAGS,
         }
     )
     allowed.update(_dataclass_config_paths(OptimizerConfig, ("optimizer",)))
