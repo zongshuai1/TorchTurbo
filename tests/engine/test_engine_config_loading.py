@@ -1462,3 +1462,30 @@ def test_gbs_negative_raises():
 def test_gbs_zero_raises():
     with pytest.raises(ValueError):
         build_from_args(TorchTurboArgs(gbs=0))
+
+
+def test_kda_cp_yaml_and_direct_config_match(tmp_path):
+    flags = (
+        "kda_cp_async",
+        "kda_cp_conv_parallel",
+        "kda_cp_early_send",
+        "kda_cp_cache_offsets",
+        "kda_cp_reuse_conv",
+        "kda_cp_replay_state",
+        "kda_cp_wave_h",
+        "kda_cp_boundary_grad",
+        "kda_cp_fast_finalize",
+    )
+    defaults = _build_from_argv([])
+    assert defaults.kda_sp_mode == "ulysses"
+    assert defaults.kda_cp_backend == "auto"
+    assert all(vars(defaults)[key] is False for key in flags)
+
+    options = dict.fromkeys(flags, True)
+    options.update(kda_sp_mode="cp", kda_cp_backend="ascendc")
+    file = _write(tmp_path, "cp.yaml", yaml.safe_dump({"engine_config": options}))
+    for cfg in (EngineConfig.from_dict(options), _build_from_argv(["--tt_config", file])):
+        assert {key: vars(cfg)[key] for key in options} == options
+        assert not options.keys() & cfg.extra.keys()
+    # A quoted false value must not become truthy through bool("false").
+    assert EngineConfig.from_dict({"kda_cp_async": "false"}).kda_cp_async is False
