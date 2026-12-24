@@ -1,0 +1,212 @@
+--- a/advance/op_kernel/gemm/block/block_scheduler_gdn_fwd_h.hpp
++++ b/advance/op_kernel/gemm/block/block_scheduler_gdn_fwd_h.hpp
+@@ -187,20 +187,4 @@
+-            uint32_t actualBatch = 0;
+-            int64_t chunkPrefix = 0;
+-            int64_t prevSeq = 0, currSeq;
+-            for (uint32_t b = 1; b <= inputTokenBatch; b++) {
+-                currSeq = gmSeqlen.GetValue(b);
+-                int64_t batchSeqLen = currSeq - prevSeq;
+-                if (batchSeqLen > 0) {
+-                    actualBatch++;
+-                    int64_t batchChunk = (batchSeqLen + chunkSize - 1) / chunkSize;
+-                    chunkPrefix += batchChunk;
+-                }
+-                prevSeq = currSeq;
+-            }
+-            // batch/tokenBatch 必须保持"逻辑序列总数"（含零长度序列）：
+-            // 任务是按 (序列, value head) 枚举的，零长度序列同样占一个任务槽，
+-            // 由 kernel 侧把 initial_state 回写为 final_state。若这里改成
+-            // actualBatch（仅非空序列数），尾部序列的任务会整体越界，表现为
+-            // 最后一条序列的 h 与 final_state 全部不被写入。
+-            totalChunks = chunkPrefix;
+-            totalTokens = prevSeq;
++            // Keep stride of the entire packed shard, including when scheduling
++            // the outgoing sequence separately from the first, incoming sequence.
++            totalChunks = gmSeqlen.GetValue(3);
++            totalTokens = seqlen;
+@@ -236,23 +220,4 @@
+-        uint32_t actualBatch = 0;
+-        int64_t chunkPrefix = 0;
+-        int64_t prevSeq = 0;
+-        for (uint32_t b = 1; b <= inputTokenBatch; ++b) {
+-            int64_t currSeq = gmSeqlen.GetValue(b);
+-            int64_t batchTokens = currSeq - prevSeq;
+-            int64_t batchChunks =
+-                batchTokens > 0 ? (batchTokens + chunkSize - 1) / chunkSize : 0;
+-            if (actualBatch == seqIdx) {
+-                stream.chunkOffset = static_cast<uint32_t>(chunkPrefix);
+-                stream.batchChunks = static_cast<uint32_t>(batchChunks);
+-                stream.tokenOffset = static_cast<uint32_t>(prevSeq);
+-                stream.batchTokens = static_cast<uint32_t>(batchTokens);
+-                return;
+-            }
+-            ++actualBatch;
+-            chunkPrefix += batchChunks;
+-            prevSeq = currSeq;
+-        }
+-        stream.chunkOffset = 0;
+-        stream.batchChunks = 0;
+-        stream.tokenOffset = 0;
+-        stream.batchTokens = 0;
++        stream.tokenOffset = gmSeqlen.GetValue(4*seqIdx);
++        stream.batchTokens = gmSeqlen.GetValue(4*seqIdx+1);
++        stream.batchChunks = (stream.batchTokens+63)/64;
++        stream.chunkOffset = gmSeqlen.GetValue(4*seqIdx+2);
+--- a/wave/chunk_gated_delta_rule_bwd_dhu_common.h
++++ b/wave/chunk_gated_delta_rule_bwd_dhu_common.h
+@@ -177 +177 @@
+-    int64_t outputChunkIdx = localChunkIdx;
++    int64_t outputChunkIdx = seqInfo.outputChunkBase + localChunkIdx;
+--- a/wave/chunk_gated_delta_rule_bwd_dhu_cube.h
++++ b/wave/chunk_gated_delta_rule_bwd_dhu_cube.h
+@@ -131 +131,9 @@
+-            GetSeqInfoCached(cuSeqlens_, *tiling_, seqIdx, seqInfoCache_, seqInfo);
++            AscendC::GlobalTensor<int64_t> plan;
++            plan.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(cuSeqlens_));
++            seqInfo.tokenStart = plan.GetValue(seqIdx * 4);
++            seqInfo.tokenEnd = plan.GetValue(seqIdx * 4 + 1);
++            seqInfo.outputChunkBase = plan.GetValue(seqIdx * 4 + 2);
++            seqInfo.seqIdx = plan.GetValue(seqIdx * 4 + 3);
++            seqInfo.bIdx = 0;
++            seqInfo.chunkCnt = (seqInfo.tokenEnd - seqInfo.tokenStart + 63) / 64;
++            seqInfo.valid = seqInfo.chunkCnt > 0;
+--- a/wave/chunk_gated_delta_rule_bwd_dhu_vector.h
++++ b/wave/chunk_gated_delta_rule_bwd_dhu_vector.h
+@@ -142,28 +141,0 @@
+-        if (hasDh0_) {
+-            const int64_t vecBlockIdx = static_cast<int64_t>(AscendC::GetBlockIdx());
+-            if (vecBlockIdx >= 0 && vecBlockIdx < dh0ClearCoreNum_) {
+-                int64_t clearOffset = vecBlockIdx * dh0ClearElemsPerCore_;
+-                int64_t clearElems = dh0ClearElemsPerCore_;
+-                if (vecBlockIdx + 1 == dh0ClearCoreNum_) {
+-                    clearOffset = (dh0ClearCoreNum_ - 1) * dh0ClearElemsPerCore_;
+-                    clearElems = dh0ClearTailElems_;
+-                }
+-                if (clearElems > 0) {
+-                    if constexpr (sizeof(DT) == sizeof(uint16_t)) {
+-                        AscendC::GlobalTensor<uint16_t> dh0ClearGm;
+-                        dh0ClearGm.SetGlobalBuffer(
+-                            reinterpret_cast<__gm__ uint16_t *>(dh0Addr_) + clearOffset);
+-                        AscendC::Fill(dh0ClearGm, static_cast<uint64_t>(clearElems),
+-                                      static_cast<uint16_t>(0));
+-                    } else {
+-                        AscendC::GlobalTensor<uint32_t> dh0ClearGm;
+-                        dh0ClearGm.SetGlobalBuffer(
+-                            reinterpret_cast<__gm__ uint32_t *>(dh0Addr_) + clearOffset);
+-                        AscendC::Fill(dh0ClearGm, static_cast<uint64_t>(clearElems),
+-                                      static_cast<uint32_t>(0));
+-                    }
+-                }
+-            }
+-            AscendC::SyncAll<true>();
+-        }
+-
+@@ -186 +158,9 @@
+-            GetSeqInfoCached(cuSeqlens_, *tiling_, seqIdx, seqInfoCache_, seqInfo);
++            AscendC::GlobalTensor<int64_t> plan;
++            plan.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(cuSeqlens_));
++            seqInfo.tokenStart = plan.GetValue(seqIdx * 4);
++            seqInfo.tokenEnd = plan.GetValue(seqIdx * 4 + 1);
++            seqInfo.outputChunkBase = plan.GetValue(seqIdx * 4 + 2);
++            seqInfo.seqIdx = plan.GetValue(seqIdx * 4 + 3);
++            seqInfo.bIdx = 0;
++            seqInfo.chunkCnt = (seqInfo.tokenEnd - seqInfo.tokenStart + 63) / 64;
++            seqInfo.valid = seqInfo.chunkCnt > 0;
+@@ -206,2 +186,2 @@
+-                    if (hasDht_) {
+-                        LoadDhtRows(stateFp32, (seqIdx * HV_ + hvBase + headOffset) * K_ * V_,
++                    if (hasDht_ && seqInfo.seqIdx + 1 == tiling_->seqNum) {
++                        LoadDhtRows(stateFp32, (hvBase + headOffset) * K_ * V_,
+@@ -490 +470 @@
+-            if (hasDh0_) {
++            if (hasDh0_ && seqInfo.seqIdx == 0) {
+@@ -516,0 +497,14 @@
++            // 8 tasks * 2 AIV per task. After both assigned heads reach GM,
++            // publish one increment to each lane of a dedicated 32-byte line.
++            if (hasDh0_ && seqInfo.seqIdx == 0) {
++                AscendC::PipeBarrier<PIPE_ALL>();
++                auto signal = stateBuf_[0].template ReinterpretCast<int32_t>();
++                AscendC::Duplicate(signal, int32_t(1), 8);
++                AscendC::PipeBarrier<PIPE_ALL>();
++                AscendC::GlobalTensor<int32_t> count;
++                count.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(dh0Addr_ + 1048576));
++                AscendC::SetAtomicAdd<int32_t>();
++                AscendC::DataCopy(count, signal, 8);
++                AscendC::SetAtomicNone();
++                AscendC::PipeBarrier<PIPE_ALL>();
++            }
+--- a/final/chunk_kda_bwd_finalize.h
++++ b/final/chunk_kda_bwd_finalize.h
+@@ -42 +42 @@
+-template <bool Q_NORM, typename BetaT>
++template <bool Q_NORM, typename BetaT, uint32_t LAST_STAGE>
+@@ -49 +49 @@
+-    constexpr uint32_t LAST_STAGE = 12;
++    static_assert(LAST_STAGE>=2 && LAST_STAGE<=12);
+@@ -227 +227 @@
+-        constexpr bool COMPACT_MASK = LAST_STAGE >= 11 && !CAPTURE && !Q_NORM;
++        constexpr bool COMPACT_MASK = LAST_STAGE >= 11 && !CAPTURE;
+--- a/final/chunk_kda_bwd_finalize_vector.h
++++ b/final/chunk_kda_bwd_finalize_vector.h
+@@ -782 +782 @@
+-                if constexpr (FINALIZE_K && !Q_NORM && !CAPTURE) {
++                if constexpr (FINALIZE_K && !CAPTURE) {
+@@ -1068,10 +1068,2 @@
+-                            if (start == 0) {
+-                                Stage11<CAPTURE, Q_NORM, FULL_CHUNK, 16>(tiling, chunk, chunkIndex, head, owner, core,
+-                                                                         capture, bank, start, end);
+-                            } else if constexpr (!Q_NORM) {
+-                                Stage11<CAPTURE, Q_NORM, FULL_CHUNK, 16, true>(
+-                                    tiling, chunk, chunkIndex, head, owner, core, capture, bank, start, end);
+-                            } else {
+-                                Stage11<CAPTURE, Q_NORM, FULL_CHUNK>(tiling, chunk, chunkIndex, head, owner, core,
+-                                                                     capture, bank, start, end);
+-                            }
++                            Stage11<CAPTURE,Q_NORM,FULL_CHUNK,16,true>(
++                                tiling,chunk,chunkIndex,head,owner,core,capture,bank,start,end);
+@@ -1148 +1140 @@
+-            auto input = ub_[(88 + slot * 24) * 1024].ReinterpretCast<float>();
++            auto input = ub_[(104 + slot * 16) * 1024].ReinterpretCast<float>();
+@@ -1163 +1155 @@
+-            AscendC::DataCopy(input[2 * ELEMENTS], dgBase[first * HEAD_DIM], ELEMENTS);
++            AscendC::DataCopy(ub_[88*1024].ReinterpretCast<float>()[slot*ELEMENTS], dgBase[first * HEAD_DIM], ELEMENTS);
+@@ -1172 +1164 @@
+-            auto input = ub_[(88 + slot * 24) * 1024].ReinterpretCast<float>();
++            auto input = ub_[(104 + slot * 16) * 1024].ReinterpretCast<float>();
+@@ -1182 +1174 @@
+-            auto input = ub_[(88 + slot * 24) * 1024].ReinterpretCast<float>();
++            auto input = ub_[(104 + slot * 16) * 1024].ReinterpretCast<float>();
+@@ -1185 +1177 @@
+-            auto dg = input[2 * ELEMENTS];
++            auto dg = ub_[88*1024].ReinterpretCast<float>()[slot*ELEMENTS];
+@@ -1242,2 +1234 @@
+-            AscendC::DataCopy(dqBase[first * HEAD_DIM], dq, ELEMENTS);
+-            AscendC::DataCopy(dgBase[first * HEAD_DIM], dg, ELEMENTS);
++            // No more dq consumers; dg is local to this AIV until Stage11.
+@@ -1324 +1315 @@
+-        static_assert(!COMPACT || (FULL_CHUNK && !CAPTURE && !K_NORM && ROWS == 16));
++        static_assert(!COMPACT || (FULL_CHUNK && !CAPTURE && ROWS == 16));
+@@ -1402 +1393 @@
+-                ub_[(COMPACT ? 88 + slot * 32 : (ROWS == 16 ? (slot == 0 ? 24 : 88) : 88 + slot * 20)) * 1024]
++                ub_[104 * 1024 + slot * 3 * E * sizeof(float)]
+@@ -1412 +1403 @@
+-                ub_[(COMPACT ? 88 + slot * 32 : (ROWS == 16 ? (slot == 0 ? 24 : 88) : 88 + slot * 20)) * 1024]
++                ub_[104 * 1024 + slot * 3 * E * sizeof(float)]
+@@ -1417,2 +1408,2 @@
+-            auto dg = input[3 * E];
+-            auto raw = COMPACT ? ub_[(64 + slot * 8) * 1024].ReinterpretCast<float>() : input[4 * E];
++            auto dg = ub_[88*1024].ReinterpretCast<float>()[(first-start)*HEAD_DIM];
++            auto raw = ub_[64*1024].ReinterpretCast<float>()[slot*E];
+@@ -1709 +1700 @@
+-            if constexpr (CAPTURE || sizeof(DTYPE_D_G) == 2) {
++            if constexpr (CAPTURE || (ROWS == 8 && sizeof(DTYPE_D_G) == 2)) {
+@@ -1788 +1779 @@
+-            ub_[(COMPACT ? 88 + slot * 32 : (ROWS == 16 ? (slot == 0 ? 24 : 88) : 88 + slot * 20)) * 1024]
++            ub_[104 * 1024 + slot * 3 * E * sizeof(float)]
+@@ -1792 +1783 @@
+-        AscendC::DataCopy(input[3 * E], ws[WS_DG_BASE / 4 + first * HEAD_DIM], E);
++        // Stage9 has already written this band of dg into UB.
+@@ -1801 +1792 @@
+-            LoadModel(input[4 * E].ReinterpretCast<DTYPE_RAW_G>(), rawG_, token + first, active, modelTiling_->rawTokenMajor);
++            LoadModel(ub_[64*1024+slot*E*sizeof(float)].ReinterpretCast<DTYPE_RAW_G>(), rawG_, token + first, active, modelTiling_->rawTokenMajor);
